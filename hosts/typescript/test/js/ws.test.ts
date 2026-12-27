@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { js } from "../../src/js/index.ts";
-import { WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { type TearServerWebSocket, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import { wrapWs } from "../../src/system/hooks.ts";
@@ -324,6 +324,7 @@ describe("the client WebSocket", () => {
             act: (app, a) => {
               if (a.kind === "connect") {
                 app.s = new WebSocket("ws://server.tear.test/x");
+                if (engine === "node") expect("terminate" in app.s).toBe(false);
                 return app.s.binaryType;
               }
               return "ok";
@@ -1423,62 +1424,50 @@ describe("the ws package, shimmed", () => {
     }
   });
 
-  test("an error event for an error without a message carries an empty message, as ws does", async () => {
+  test("an error event for an error without a message carries an empty message, as ws does", () => {
+    const sock = new WsSocket({ server: {} as TearServerWebSocket });
     const log: unknown[] = [];
-    const h = track(
-      drive(
-        js<null, unknown>({
-          runtime: builtins(),
-          start: () => null,
-          act: () => {
-            const sock = new WsSocket("ws://server.tear.test/x");
-            sock.addEventListener("error", (ev) => log.push((ev as { message?: string }).message));
-            sock.emit("error", Object.assign(new Error("boom"), { message: undefined }));
-            sock.emit("error", new Error("plain"));
-            return log.splice(0);
-          },
-        }),
-        "client",
-      ),
-    );
-    ok(await h.open());
-    expect(ok(await h.act({})).result).toEqual(["", "plain"]);
+    sock.addEventListener("error", (ev) => log.push((ev as ErrorEvent).message));
+    sock.emit("error", { code: "ECONNRESET" });
+    sock.emit("error", new Error("plain"));
+    expect(log).toEqual(["", "plain"]);
   });
 
-  test("terminating a client socket cuts with 1006, not clean, like ws's terminate", async () => {
-    const log: unknown[] = [];
-    let sock: WsSocket | null = null;
-    const h = track(
-      drive(
-        js<null, { kind: string }>({
-          runtime: builtins(),
-          start: () => null,
-          act: (_app, a) => {
-            if (a.kind === "connect") {
-              sock = new WsSocket("ws://server.tear.test/feed");
-              sock.addEventListener("close", (ev) => {
-                const e = ev as unknown as { code: number; reason: string; wasClean: boolean };
-                log.push([e.code, e.reason, e.wasClean]);
-              });
-              return "connecting";
-            }
-            if (a.kind === "terminate") {
-              sock!.terminate();
-              return "terminated";
-            }
-            return log.splice(0);
-          },
-        }),
-        "client",
-      ),
-    );
-    ok(await h.open());
-    const connected = ok(await h.act({ kind: "connect" }));
-    expect(connected.result).toBe("connecting");
-    expect(json(connected.out)[0].kind).toBe("ws-open");
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
-    const terminated = ok(await h.act({ kind: "terminate" }));
-    expect(json(terminated.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "reset", reason: "terminated" }]);
-    expect(ok(await h.act({})).result).toEqual([[1006, "", false]]);
-  });
+  for (const state of ["connecting", "open"] as const) {
+    test(`terminating a client socket while ${state} closes with 1006 after the call returns, as ws does`, async () => {
+      const log: unknown[] = [];
+      let sock: WsSocket | null = null;
+      const h = track(
+        drive(
+          js<null, { kind: string }>({
+            runtime: builtins(),
+            start: () => null,
+            act: (_app, a) => {
+              if (a.kind === "connect") {
+                sock = new WsSocket("ws://server.tear.test/feed");
+                return null;
+              }
+              if (a.kind === "terminate") {
+                sock!.terminate();
+                sock!.on("error", () => log.push("error"));
+                sock!.addEventListener("close", (ev) => {
+                  const e = ev as CloseEvent;
+                  log.push([e.code, e.reason, e.wasClean]);
+                });
+                return null;
+              }
+              return log;
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act({ kind: "connect" }));
+      if (state === "open") ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      const terminated = ok(await h.act({ kind: "terminate" }));
+      expect(json(terminated.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "reset", reason: "terminated" }]);
+      expect(ok(await h.act({ kind: "log" })).result).toEqual([...(state === "connecting" ? ["error"] : []), [1006, "", false]]);
+    });
+  }
 });

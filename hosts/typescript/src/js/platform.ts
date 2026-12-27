@@ -1069,8 +1069,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const route = this.route(url);
     if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    // Each engine's own WebSocket default (blob on Node, nodebuffer on Bun), from the configured
-    // engine when `js()` got one, else from the runtime this host runs on.
+    // The configured engine's default; without one, that of the runtime this host runs on.
     const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
     const binaryType = engine === "node" ? "blob" : "nodebuffer";
     const ws = new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, binaryType);

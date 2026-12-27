@@ -10,7 +10,6 @@
  */
 import { EventEmitter } from "node:events";
 import { SystemFailure } from "../system/contract.ts";
-import { isBunRuntime } from "../system/hooks.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
 
 /** What the sockets need from the platform. */
@@ -27,6 +26,7 @@ export const CLOSING = 2;
 export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
+const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
 
@@ -83,7 +83,7 @@ function closeEvent(code: number, reason: string, wasClean: boolean): Event {
 }
 
 function errorEvent(error: unknown): Event {
-  const message = error instanceof Error ? error.message ?? "" : String(error);
+  const message = (error as Partial<Error> | undefined)?.message ?? "";
   const E = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent;
   if (E !== undefined) return new E("error", { error, message });
   return Object.assign(new Event("error"), { error, message });
@@ -158,7 +158,7 @@ export class TearClientWebSocket extends EventTarget {
   protocol = "";
   readonly extensions = "";
   readonly bufferedAmount = 0;
-  binaryType: "nodebuffer" | "arraybuffer" | "blob" = isBunRuntime ? "nodebuffer" : "blob";
+  binaryType: "nodebuffer" | "arraybuffer" | "blob";
   onopen: ((ev: Event) => unknown) | null = null;
   onmessage: ((ev: MessageEvent) => unknown) | null = null;
   onerror: ((ev: Event) => unknown) | null = null;
@@ -175,14 +175,14 @@ export class TearClientWebSocket extends EventTarget {
     to: string,
     url: string,
     protocols: readonly string[],
-    binaryType?: TearClientWebSocket["binaryType"],
+    binaryType: TearClientWebSocket["binaryType"],
   ) {
     super();
     this.port = port;
     this.conn = conn;
     this.to = to;
     this.url = url;
-    if (binaryType !== undefined) this.binaryType = binaryType;
+    this.binaryType = binaryType;
     port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols] });
   }
 
@@ -197,25 +197,16 @@ export class TearClientWebSocket extends EventTarget {
     if (this.readyState === CLOSING || this.readyState === CLOSED) return;
     const node = this.port.node();
     if (this.readyState === CONNECTING) {
-      this.readyState = CLOSED;
-      this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason: "aborted" });
-      queueMicrotask(() => {
-        this.fire(new Event("error"));
-        this.fire(closeEvent(1006, "", false));
-      });
+      this.abort("aborted");
       return;
     }
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "ws-close", code: code ?? 1005, reason: reason ?? "" });
   }
 
-  /** Closes abnormally: the client sees 1006. */
-  terminate(): void {
-    if (this.readyState === CLOSED) return;
-    this.readyState = CLOSED;
-    this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "reset", reason: "terminated" });
-    this.fire(new Event("error"));
-    this.fire(closeEvent(1006, "", false));
+  /** The `ws` package's `terminate()`. A symbol, because Node's global `WebSocket` has no such method. */
+  [TERMINATE](): void {
+    if (this.readyState !== CLOSED) this.abort("terminated");
   }
 
   [CONTROL](kind: "ws-ping" | "ws-pong", body?: Body): void {
@@ -287,6 +278,17 @@ export class TearClientWebSocket extends EventTarget {
   /** The trial ended: no more events. */
   drop(): void {
     this.readyState = CLOSED;
+  }
+
+  /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns. */
+  private abort(reason: string): void {
+    const node = this.port.node();
+    this.readyState = CLOSED;
+    this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
+    queueMicrotask(() => {
+      this.fire(new Event("error"));
+      this.fire(closeEvent(1006, "", false));
+    });
   }
 
   private fire(ev: Event): void {
@@ -550,6 +552,7 @@ export class WsSocket extends EventEmitter {
     ping?(data?: unknown): unknown;
     pong?(data?: unknown): unknown;
     [CONTROL]?(kind: "ws-ping" | "ws-pong", body?: Body): void;
+    [TERMINATE]?(): void;
   };
 
   constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
@@ -663,7 +666,8 @@ export class WsSocket extends EventEmitter {
   }
 
   terminate(): void {
-    if (this.inner.terminate !== undefined) this.inner.terminate();
+    if (this.inner[TERMINATE] !== undefined) this.inner[TERMINATE]();
+    else if (this.inner.terminate !== undefined) this.inner.terminate();
     else this.inner.close();
   }
 
@@ -741,11 +745,9 @@ export class WsSocket extends EventEmitter {
   }
 }
 
-// ws 8 defines the on… attributes enumerable (a for…in over a socket lists them); plain class
-// accessors are not, so re-describe them enumerable after the fact.
+// ws 8 defines these enumerable; class accessors aren't.
 for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
-  const d = Object.getOwnPropertyDescriptor(WsSocket.prototype, name);
-  if (d !== undefined) Object.defineProperty(WsSocket.prototype, name, { ...d, enumerable: true });
+  Object.defineProperty(WsSocket.prototype, name, { enumerable: true });
 }
 
 /** What a `ws` `WebSocketServer` needs from the platform. */

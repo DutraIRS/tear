@@ -27,6 +27,7 @@ export const CLOSED = 3;
 
 const CONTROL: unique symbol = Symbol("tear.ws.control");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
+const ABORTED: unique symbol = Symbol("tear.ws.aborted");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
 
@@ -163,6 +164,7 @@ export class TearClientWebSocket extends EventTarget {
   onmessage: ((ev: MessageEvent) => unknown) | null = null;
   onerror: ((ev: Event) => unknown) | null = null;
   onclose: ((ev: Event) => unknown) | null = null;
+  [ABORTED] = false; // aborted by this side
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -282,11 +284,15 @@ export class TearClientWebSocket extends EventTarget {
 
   /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns. */
   private abort(reason: string): void {
+    if (this[ABORTED]) return;
     const node = this.port.node();
-    this.readyState = CLOSED;
+    const connecting = this.readyState === CONNECTING;
+    this[ABORTED] = true;
+    this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "reset", reason });
     queueMicrotask(() => {
-      this.fire(new Event("error"));
+      this.readyState = CLOSED;
+      if (connecting) this.fire(new Event("error"));
       this.fire(closeEvent(1006, "", false));
     });
   }
@@ -299,6 +305,13 @@ export class TearClientWebSocket extends EventTarget {
     } catch (err) {
       this.port.fail(err);
     }
+  }
+}
+
+/** Adds Bun's `terminate()`. */
+export class TearBunClientWebSocket extends TearClientWebSocket {
+  terminate(): void {
+    this[TERMINATE]();
   }
 }
 
@@ -554,6 +567,7 @@ export class WsSocket extends EventEmitter {
     [CONTROL]?(kind: "ws-ping" | "ws-pong", body?: Body): void;
     [TERMINATE]?(): void;
   };
+  private closePending = false; // ws stays CLOSING until close fires
 
   constructor(address: string | URL | { server: TearServerWebSocket }, protocols?: string | string[]) {
     super();
@@ -565,6 +579,7 @@ export class WsSocket extends EventEmitter {
     const client = new WS(String(address), protocols);
     this.inner = client;
     client.binaryType = "nodebuffer";
+    this.closePending = true;
     let opened = false;
     client.addEventListener("open", () => {
       opened = true;
@@ -576,10 +591,12 @@ export class WsSocket extends EventEmitter {
     });
     // Like ws: a failed handshake is an error; a dropped connection is only a close (1006).
     client.addEventListener("error", () => {
-      if (!opened) this.emit("error", new Error("WebSocket connection failed"));
+      if (opened) return;
+      this.emit("error", new Error(client[ABORTED] ? "WebSocket was closed before the connection was established" : "WebSocket connection failed"));
     });
     client.addEventListener("close", (ev) => {
       const e = ev as unknown as { code: number; reason: string };
+      this.closePending = false;
       this.emit("close", e.code, Buffer.from(e.reason));
     });
     client.addEventListener("ping", (ev) => this.emit("ping", (ev as MessageEvent).data));
@@ -587,7 +604,8 @@ export class WsSocket extends EventEmitter {
   }
 
   get readyState(): number {
-    return this.inner.readyState;
+    const state = this.inner.readyState;
+    return state === CLOSED && this.closePending ? CLOSING : state;
   }
 
   get onopen(): ((ev: Event) => unknown) | null {
@@ -630,7 +648,7 @@ export class WsSocket extends EventEmitter {
     if (!isWsDomEventType(type)) return;
     if (listener === null || listener === undefined) return;
     if (typeof listener !== "function" && typeof listener !== "object") return;
-    const once = typeof options === "object" && options !== null && options.once === true;
+    const once = typeof options === "object" && Boolean(options?.once);
     this.addDomListener(type, listener, once, false);
   }
 

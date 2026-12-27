@@ -31,6 +31,7 @@ import {
   type WsServerHost,
   WsServer,
   WsSocket,
+  TearBunClientWebSocket,
   TearClientWebSocket,
   TearServerWebSocket,
   Topics,
@@ -1071,8 +1072,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const conn = `${this.nodeName()}/${this.nextConn++}`;
     // The configured engine's default; without one, that of the runtime this host runs on.
     const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
-    const binaryType = engine === "node" ? "blob" : "nodebuffer";
-    const ws = new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, binaryType);
+    const ws =
+      engine === "node"
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob")
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer");
     this.wsClients.set(conn, ws);
     return ws;
   }

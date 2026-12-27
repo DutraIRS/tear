@@ -19,7 +19,7 @@ import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
 import { markFetchReset } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
-import { type SpawnApi, currentNetTarget, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
+import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
 import { type BunRoute, bunRoutes, matchRoute, withCookies } from "./bun-routes.ts";
 import { webFetch } from "./web-fetch.ts";
@@ -1069,7 +1069,11 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const route = this.route(url);
     if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    const ws = new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols);
+    // Each engine's own WebSocket default (blob on Node, nodebuffer on Bun), from the configured
+    // engine when `js()` got one, else from the runtime this host runs on.
+    const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
+    const binaryType = engine === "node" ? "blob" : "nodebuffer";
+    const ws = new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, binaryType);
     this.wsClients.set(conn, ws);
     return ws;
   }

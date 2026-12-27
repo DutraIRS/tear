@@ -83,7 +83,7 @@ function closeEvent(code: number, reason: string, wasClean: boolean): Event {
 }
 
 function errorEvent(error: unknown): Event {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = error instanceof Error ? error.message ?? "" : String(error);
   const E = (globalThis as { ErrorEvent?: typeof ErrorEvent }).ErrorEvent;
   if (E !== undefined) return new E("error", { error, message });
   return Object.assign(new Event("error"), { error, message });
@@ -175,12 +175,14 @@ export class TearClientWebSocket extends EventTarget {
     to: string,
     url: string,
     protocols: readonly string[],
+    binaryType?: TearClientWebSocket["binaryType"],
   ) {
     super();
     this.port = port;
     this.conn = conn;
     this.to = to;
     this.url = url;
+    if (binaryType !== undefined) this.binaryType = binaryType;
     port.send({ conn, from: port.node(), to, kind: "ws-open", url, protocols: [...protocols] });
   }
 
@@ -205,6 +207,15 @@ export class TearClientWebSocket extends EventTarget {
     }
     this.readyState = CLOSING;
     this.port.send({ conn: this.conn, from: node, to: this.to, kind: "ws-close", code: code ?? 1005, reason: reason ?? "" });
+  }
+
+  /** Closes abnormally: the client sees 1006. */
+  terminate(): void {
+    if (this.readyState === CLOSED) return;
+    this.readyState = CLOSED;
+    this.port.send({ conn: this.conn, from: this.port.node(), to: this.to, kind: "reset", reason: "terminated" });
+    this.fire(new Event("error"));
+    this.fire(closeEvent(1006, "", false));
   }
 
   [CONTROL](kind: "ws-ping" | "ws-pong", body?: Body): void {
@@ -728,6 +739,13 @@ export class WsSocket extends EventEmitter {
     else this.inner.pong?.(data);
     if (done !== undefined) queueMicrotask(() => done());
   }
+}
+
+// ws 8 defines the on… attributes enumerable (a for…in over a socket lists them); plain class
+// accessors are not, so re-describe them enumerable after the fact.
+for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+  const d = Object.getOwnPropertyDescriptor(WsSocket.prototype, name);
+  if (d !== undefined) Object.defineProperty(WsSocket.prototype, name, { ...d, enumerable: true });
 }
 
 /** What a `ws` `WebSocketServer` needs from the platform. */
